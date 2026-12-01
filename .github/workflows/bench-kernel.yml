@@ -1,0 +1,62 @@
+name: Benchmark kernel build size
+
+# Temporary. Builds linux-omarchy on the 32 and 64 vCPU droplets and records
+# CPU, memory and disk while it runs. Uploads no package and publishes nothing.
+on:
+  push:
+    branches: [bench-kernel-64]
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: bench (${{ matrix.size }}, run ${{ matrix.run }})
+    runs-on: ["self-hosted", "${{ matrix.label }}"]
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3]
+        size: [32, 64]
+        include:
+          - {size: 32, label: omarchy-builder}
+          - {size: 64, label: omarchy-builder-large}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Machine
+        run: |
+          nproc; free -h; lscpu; df -h / /tmp; lsblk
+          curl -fsS -m 2 http://169.254.169.254/metadata/v1.json | jq -c '{region}' || true
+      - name: Build
+        env:
+          CONTAINER_ENGINE: docker
+        run: |
+          set -euo pipefail
+          published="ghcr.io/omacom/omarchy-pkg-builder:$(bin/builder-image key --arch x86_64 --mirror edge)"
+          docker pull --quiet "$published"
+          docker tag "$published" omarchy-pkg-builder:latest-x86_64-edge
+          export OMARCHY_SKIP_BUILDER_IMAGE=1
+          # One sample a second: total CPU jiffies by state, MemAvailable, run queue.
+          ( while :; do
+              printf '%s ' "$(date +%s.%N)"; awk '/^cpu /{printf "%s %s %s %s %s %s %s ",$2,$3,$4,$5,$6,$7,$8}' /proc/stat
+              awk '/MemAvailable/{printf "%s ",$2}' /proc/meminfo; cut -d' ' -f1-4 /proc/loadavg | tr '\n' ' '
+              awk '$3=="vda"{printf "%s %s %s",$6,$10,$13}' /proc/diskstats; echo; sleep 1; done > /tmp/samples.txt ) &
+          sampler=$!
+          date +%s.%N > /tmp/start
+          bin/build --mirror edge --arch x86_64 --package linux-omarchy 2>&1 | while IFS= read -r l; do printf "%s %s\n" "$EPOCHREALTIME" "$l"; done > /tmp/build.log || rc=$?
+          date +%s.%N > /tmp/end
+          kill "$sampler" || true
+          exit "${rc:-0}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bench-${{ matrix.size }}-${{ matrix.run }}
+          path: |
+            /tmp/samples.txt
+            /tmp/start
+            /tmp/end
+            /tmp/build.log
+          retention-days: 3
